@@ -23,6 +23,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.Application;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
@@ -64,7 +65,8 @@ public class SharePointLists extends Application {
 
 	@GET
 	@Produces(MediaType.APPLICATION_JSON)
-	public Response getLists(@Context HttpServletRequest request) {
+	public Response getLists(@Context HttpServletRequest request,
+			@QueryParam("siteUrl") String siteUrl) {
 
 		String conn = "surveyKPI-SharePointLists-get";
 		Connection sd = SDDataSource.getConnection(conn);
@@ -75,7 +77,11 @@ public class SharePointLists extends Application {
 			ResourceBundle localisation = ResourceBundle.getBundle("org.smap.sdal.resources.SmapResources", locale);
 
 			ServerData serverData = new ServerManager().getServer(sd, localisation);
-			List<String> titles = SharePointManager.getAvailableLists(serverData);
+			// Default to the configured server URL when no override is given —
+			// preserves the existing resources-page caller.
+			String resolvedSite = (siteUrl != null && !siteUrl.isBlank())
+					? siteUrl : serverData.sharepoint_url;
+			List<String> titles = SharePointManager.getAvailableLists(serverData, resolvedSite);
 			return Response.ok(new Gson().toJson(titles)).build();
 		} catch (Exception e) {
 			log.log(Level.SEVERE, e.getMessage(), e);

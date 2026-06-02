@@ -48,6 +48,9 @@ import org.smap.sdal.managers.DocumentUploadManager;
 import org.smap.sdal.managers.ExternalFileManager;
 import org.smap.sdal.managers.LogManager;
 import org.smap.sdal.managers.MessagingManager;
+import org.smap.sdal.managers.NotificationManager;
+import org.smap.sdal.managers.ServerManager;
+import org.smap.sdal.managers.SharePointManager;
 import org.smap.sdal.managers.SurveyManager;
 import org.smap.sdal.managers.SurveyTableManager;
 import org.smap.sdal.model.ChangeElement;
@@ -57,7 +60,10 @@ import org.smap.sdal.model.ChangeSet;
 import org.smap.sdal.model.GroupDetails;
 import org.smap.sdal.model.Language;
 import org.smap.sdal.model.MetaItem;
+import org.smap.sdal.model.Notification;
+import org.smap.sdal.model.NotifyDetails;
 import org.smap.sdal.model.Pulldata;
+import org.smap.sdal.model.ServerData;
 import org.smap.sdal.model.SurveyDAO;
 import org.smap.sdal.model.SurveyIdent;
 import org.smap.sdal.model.SurveySummary;
@@ -634,6 +640,149 @@ public class Surveys extends Application {
 		return response;
 	}
 	
+
+	// Atomic create: SharePoint list first, SMAP form second, notification last.
+	// SP-first ordering means a SMAP form is never created without its backing
+	// list. List exists → 409. SMAP form fails after list created → deleteList
+	// rollback. Notification fails after both exist → logged, not rolled back
+	// (user can re-link via the notifications UI).
+	@POST
+	@Path("/newSpLinked/{project}/{name}")
+	@Produces("application/json")
+	public Response createNewSurveySpLinked(@Context HttpServletRequest request,
+			@PathParam("project") int projectId,
+			@PathParam("name") String name,
+			@FormParam("existing") boolean existing,
+			@FormParam("existing_survey") int existingSurveyId,
+			@FormParam("existing_form") int existingFormId,
+			@FormParam("shared_results") boolean sharedResults,
+			@FormParam("sp_site_url") String spSiteUrl
+			) {
+
+		if (!"XMLHttpRequest".equals(request.getHeader("X-Requested-With"))) {
+			log.info("Error: Non ajax request");
+			throw new AuthorisationException();
+		}
+		if (spSiteUrl == null || spSiteUrl.isBlank()) {
+			return Response.status(Status.BAD_REQUEST)
+					.entity("sp_site_url is required").build();
+		}
+
+		String connectionString = "surveyKPI - create new sp-linked survey";
+		log.info("userevent: " + request.getRemoteUser() + " create new sp-linked survey "
+				+ name + " at " + spSiteUrl);
+
+		boolean superUser = false;
+		Connection sd = SDDataSource.getConnection(connectionString);
+		aUpdate.isAuthorised(sd, request.getRemoteUser());
+		aUpdate.isValidProject(sd, request.getRemoteUser(), projectId);
+		if (existing) {
+			try {
+				superUser = GeneralUtilityMethods.isSuperUser(sd, request.getRemoteUser());
+			} catch (Exception e) { }
+			aUpdate.isValidSurvey(sd, request.getRemoteUser(), existingSurveyId, false, superUser);
+		}
+
+		org.smap.sdal.model.Survey survey = null;
+		String basePath = GeneralUtilityMethods.getBasePath(request);
+
+		Response response = null;
+		Connection cResults = ResultsDataSource.getConnection(connectionString);
+
+		try {
+			Locale locale = new Locale(GeneralUtilityMethods.getUserLanguage(sd, request, request.getRemoteUser()));
+			ResourceBundle localisation = ResourceBundle.getBundle("org.smap.sdal.resources.SmapResources", locale);
+
+			SurveyManager sm = new SurveyManager(localisation, "UTC");
+			if (sm.surveyExists(sd, name, projectId)) {
+				// 409 conflict (not 500) — the SMAP form name is taken, same shape
+				// of failure as the SP-list collision case below. Lets the modal
+				// surface a clear "name already used" message.
+				String msg = localisation.getString("tu_ae");
+				msg = msg.replaceAll("%s1", name);
+				return Response.status(Status.CONFLICT).entity(msg).build();
+			}
+
+			ServerData serverData = new ServerManager().getServer(sd, localisation);
+
+			// 1. SP list — on collision, fail before any SMAP write.
+			try {
+				SharePointManager.createList(serverData, spSiteUrl, name);
+			} catch (SharePointManager.ListAlreadyExistsException e) {
+				return Response.status(Status.CONFLICT).entity(e.getMessage()).build();
+			}
+
+			// 2. SMAP form — roll back the SP list on failure (TOCTOU against a
+			//    concurrent form-create with the same name).
+			int sId;
+			try {
+				sId = sm.createNewSurvey(sd, name, projectId, existing, existingSurveyId,
+						sharedResults, request.getRemoteUser(), superUser);
+			} catch (Exception e) {
+				try { SharePointManager.deleteList(serverData, spSiteUrl, name); }
+				catch (Exception rollbackErr) {
+					log.log(Level.SEVERE, "Rollback delete of SP list '" + name
+							+ "' failed after SMAP form create error — manual cleanup needed",
+							rollbackErr);
+				}
+				throw e;
+			}
+
+			// 3. Notification — link form to list. On failure, both exist but
+			//    unlinked; logged loudly, user can re-link manually.
+			Notification n = new Notification();
+			n.name = "SharePoint: " + name;
+			n.enabled = true;
+			n.trigger = "submission";
+			n.target = "sharepoint_list";
+			n.s_id = sId;
+			n.p_id = projectId;
+			NotifyDetails nd = new NotifyDetails();
+			nd.sp_list_title = name;
+			nd.sp_operation = "insert";
+			n.notifyDetails = nd;
+			try {
+				new NotificationManager(localisation).addNotification(sd, null,
+						request.getRemoteUser(), n, "UTC");
+			} catch (Exception e) {
+				log.log(Level.SEVERE, "SP-linked form created (sId=" + sId + ", list='"
+						+ name + "') but notification creation failed — form unlinked; "
+						+ "user can re-link manually via the notifications UI.", e);
+				throw e;
+			}
+
+			survey = sm.getById(sd, cResults, request.getRemoteUser(), false, sId, true,
+					basePath, null, false, false, true, true, false,
+					"internal", false, false, true, null,
+					false, false, true);
+			log.info("userevent: " + request.getRemoteUser() + " : create sp-linked survey : "
+					+ name + " in project " + projectId + " linked to " + spSiteUrl);
+
+			response = Response.ok(gson.toJson(survey.surveyData)).build();
+
+		} catch (ApplicationException e) {
+			response = Response.status(Status.INTERNAL_SERVER_ERROR).entity(e.getMessage()).build();
+		} catch (SQLException e) {
+			if (e.getMessage().contains("duplicate key")) {
+				String msg = "There is already a form called " + name + " in this project";
+				response = Response.status(Status.INTERNAL_SERVER_ERROR).entity(msg).build();
+				log.info(msg + e.getMessage());
+				log.log(Level.SEVERE, "SQL Error", e);
+			} else {
+				log.log(Level.SEVERE, "SQL Error", e);
+				response = Response.status(Status.INTERNAL_SERVER_ERROR).entity(e.getMessage()).build();
+			}
+		} catch (Exception e) {
+			log.log(Level.SEVERE, "Exception", e);
+			response = Response.status(Status.INTERNAL_SERVER_ERROR).entity(e.getMessage()).build();
+		} finally {
+			SDDataSource.closeConnection(connectionString, sd);
+			ResultsDataSource.closeConnection(connectionString, cResults);
+		}
+
+		return response;
+	}
+
 
 	/*
 	 * Update the survey languages

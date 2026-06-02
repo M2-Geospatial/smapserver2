@@ -202,25 +202,28 @@ public class SharePointManager {
 		return getAccessToken(sd);  // S2S — return JWT
 	}
 
-	/*
-	 * Return the titles of all non-hidden SharePoint lists.
-	 * Used to populate the list-title dropdown on the resources page.
-	 */
+	// Titles of all non-hidden lists at the configured SP server.
 	public static List<String> getAvailableLists(ServerData sd) throws Exception {
+		return getAvailableLists(sd, sd.sharepoint_url);
+	}
+
+	// Same as above but at an explicit site URL. siteUrl must share a host with
+	// sd.sharepoint_url — the JWT aud is derived from the configured host.
+	public static List<String> getAvailableLists(ServerData sd, String siteUrl) throws Exception {
 		String token = authenticate(sd);
-		String url   = stripTrailingSlash(sd.sharepoint_url)
+		String url   = stripTrailingSlash(siteUrl)
 				+ "/_api/web/lists?$select=Title&$filter=Hidden%20eq%20false";
 
 		List<String> titles = new ArrayList<>();
 
 		try {
 			log.info("Getting sharepoint lists: " + url);
-			String body = get(url, token);		
+			String body = get(url, token);
 			JsonArray items = JsonParser.parseString(body)
 					.getAsJsonObject()
 					.getAsJsonObject("d")
 					.getAsJsonArray("results");
-	
+
 			for (JsonElement el : items) {
 				titles.add(el.getAsJsonObject().get("Title").getAsString());
 			}
@@ -376,6 +379,81 @@ public class SharePointManager {
 			rows.add(row);
 		}
 		return rows;
+	}
+
+	// Distinct from generic Exception so the endpoint can map it to HTTP 409.
+	public static class ListAlreadyExistsException extends Exception {
+		private static final long serialVersionUID = 1L;
+		public ListAlreadyExistsException(String message) { super(message); }
+	}
+
+	// Create an empty custom-list at siteUrl. Refuses on collision; siteUrl
+	// must share a host with sd.sharepoint_url.
+	public static void createList(ServerData sd, String siteUrl, String title)
+			throws ListAlreadyExistsException, Exception {
+		String base   = stripTrailingSlash(siteUrl);
+		String token  = authenticate(sd);
+		// Re-check immediately before POST — TOCTOU defence against the caller's pre-check.
+		if (listExistsWithToken(base, token, title)) {
+			throw new ListAlreadyExistsException("A SharePoint list named '"
+					+ title + "' already exists at " + base);
+		}
+		String digest = getRequestDigest(base, token);
+
+		JsonObject body = new JsonObject();
+		JsonObject meta = new JsonObject();
+		meta.addProperty("type", "SP.List");
+		body.add("__metadata", meta);
+		body.addProperty("AllowContentTypes", true);
+		body.addProperty("BaseTemplate", 100);  // Custom List
+		body.addProperty("ContentTypesEnabled", false);
+		body.addProperty("Title", title);
+
+		postJson(base + "/_api/web/lists", token, body.toString(),
+				"POST", null, digest);
+		log.info("SharePoint: created list '" + title + "' at " + base);
+	}
+
+	// Compensating action for /surveys/newSpLinked. Caller logs loudly on failure.
+	public static void deleteList(ServerData sd, String siteUrl, String title)
+			throws Exception {
+		String base   = stripTrailingSlash(siteUrl);
+		String token  = authenticate(sd);
+		String digest = getRequestDigest(base, token);
+
+		String url = base + "/_api/web/lists/getbytitle('"
+				+ encodeTitle(title) + "')";
+
+		// SP DELETE tunnelled over POST, same pattern as updateListItem MERGE above.
+		HttpURLConnection conn = openConnection(url, "POST", token, false);
+		conn.setRequestProperty("X-HTTP-Method", "DELETE");
+		conn.setRequestProperty("IF-MATCH", "*");
+		conn.setRequestProperty("X-RequestDigest", digest);
+		conn.setRequestProperty("Content-Length", "0");
+		conn.setDoOutput(true);
+		try (OutputStream os = conn.getOutputStream()) { /* empty body */ }
+
+		int status = conn.getResponseCode();
+		String responseBody = readResponse(conn);
+		if (status < 200 || status >= 300) {
+			throw new Exception("Delete list '" + title + "' failed, HTTP "
+					+ status + ": " + responseBody);
+		}
+		log.info("SharePoint: deleted list '" + title + "' at " + base);
+	}
+
+	private static boolean listExistsWithToken(String siteUrl, String token,
+			String title) throws Exception {
+		String url = siteUrl + "/_api/web/lists/getbytitle('"
+				+ encodeTitle(title) + "')?$select=Id";
+		HttpURLConnection conn = openConnection(url, "GET", token, false);
+		int status = conn.getResponseCode();
+		readResponse(conn);
+		if (status == 404) return false;
+		if (status >= 200 && status < 300) return true;
+		// Raise on other non-2xx rather than treating "list is free" optimistically.
+		throw new Exception("List existence check for '" + title
+				+ "' failed, HTTP " + status);
 	}
 
 	// -------------------------------------------------------------------------
